@@ -166,10 +166,10 @@ window.__ModuleLoader__.load({
           name: 'conversation.composer.dock',
           id: 'import-compact',
           order: -9,
-          // The slot's inject callback receives the session id, and whatever it
-          // returns becomes the component's props. The dock itself renders with
-          // no props, so this is the only way to learn the current session.
-          inject: (sessionId) => ({ sessionId }),
+          // No inject callback: the slot contract lists `sessionId` among its
+          // standardProps, so it arrives on the component's props by itself.
+          // Declaring inject here overrode it with the callback's argument,
+          // which is not the session id, and left the component with undefined.
         }, ImportCompact))
       },
     }
