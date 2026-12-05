@@ -20,7 +20,16 @@
  * 模型），所以默认就是当前会话的供应商，不会偷偷换别家。
  * ============================================================================
  */
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
+/**
+ * Brand one command-definition identity.
+ *
+ * Inlined on purpose. The host's copy is `CommandDefinitionId(id) => id` — a
+ * type brand with no validation — but `~/.dsh/profiles/node_modules/@deepseek-ai`
+ * holds symlinks into an older dev workspace whose `dsh-commands` root does not
+ * export it, so importing it makes the plugin fail to activate depending on how
+ * the profile resolves. The identity string itself is what the registry stores.
+ */
+const CommandDefinitionId = (id) => id
 
 export const name = 'import-compact'
 
