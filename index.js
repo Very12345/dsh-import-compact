@@ -135,18 +135,95 @@ function describe(verdict) {
  * supported way in — it uses the host's own span selection, summarizer and
  * durable event sequence.
  *
- * @returns the command result text, or `undefined` when `/compact` is unknown.
+ * @returns the command result, or `undefined` when `/compact` is unknown.
  */
 async function compactOnce(ctx, agent, signal) {
   const controller = new AbortController()
   const abort = () => controller.abort()
   signal?.addEventListener?.('abort', abort)
   try {
-    const result = await ctx.commands.execute(agent, '/compact', [], controller.signal)
-    return result
+    return await ctx.commands.execute(agent, '/compact', [], controller.signal)
   } finally {
     signal?.removeEventListener?.('abort', abort)
   }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-shrinking, so the summarizer request itself can fit in the window
+// ---------------------------------------------------------------------------
+
+/**
+ * Shadow a prefix of the surface WITHOUT calling a model.
+ *
+ * Why this exists: `/compact` asks the model to summarize everything it shadows,
+ * so when a session is 206% of the window the summarization request is itself
+ * over the window and the host answers "Compaction could not produce a useful
+ * summary". Shadowing is only a projection — the events stay in the log — so a
+ * placeholder summary costs nothing and brings the request back under the limit.
+ *
+ * @returns the number of shadowed nodes, or 0 when nothing could be shadowed.
+ */
+function shadowPrefix(session, maxChars, reason) {
+  const surface = session.surface?.nodes ?? []
+  if (surface.length < 3) return 0
+
+  const events = session.eventsSnapshot?.() ?? []
+  const bySeq = new Map(events.map((e) => [e.seq, e]))
+  // A system/message that opens the surface is protected by the format.
+  const headProtected = bySeq.get(surface[0])?.type === 'system/message'
+  const firstIdx = headProtected ? 1 : 0
+  if (firstIdx >= surface.length - 1) return 0
+
+  const textLength = (event) => {
+    if (!event) return 0
+    const content = event.type === 'tool/result'
+      ? (event.data?.message?.content ?? event.data?.content)
+      : event.type === 'user/message' ? event.data?.content : event.data?.message?.content
+    if (typeof content === 'string') return content.length
+    if (!Array.isArray(content)) return 0
+    return content
+      .map((block) => (block?.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+      .join('').length
+  }
+
+  // Walk from the end, keeping the newest nodes that fit maxChars; shadow the rest.
+  let kept = 0
+  let keepFrom = surface.length
+  while (keepFrom > firstIdx) {
+    const next = textLength(bySeq.get(surface[keepFrom - 1]))
+    if (kept + next > maxChars && keepFrom < surface.length) break
+    kept += next
+    keepFrom -= 1
+  }
+  if (keepFrom <= firstIdx) return 0
+
+  const seqs = surface.slice(firstIdx, keepFrom)
+  const shadowedChars = seqs.reduce((total, seq) => total + textLength(bySeq.get(seq)), 0)
+  const compactionId = `import-compact-shrink-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+
+  const summary = [
+    '<compacted-summary>',
+    '',
+    `较早的 ${seqs.length} 条历史在此处折叠（约 ${shadowedChars} 字符），原始记录仍保存在会话日志中。`,
+    reason,
+    '',
+    '需要这段内容时，请用户指明要回溯的范围。',
+    '',
+    '</compacted-summary>',
+  ].join('\n')
+
+  session.append('compaction/start', { compactionId, turn: null })
+  session.append('compaction/summary', {
+    compactionId,
+    summary: [{ type: 'text', text: summary }],
+    shadowedRange: { start: seqs[0], end: seqs[seqs.length - 1] },
+    shadowedSeqs: seqs,
+    shadowedTokenCount: Math.round(shadowedChars / 3.6),
+    provider: 'import-compact',
+    model: 'shrink',
+  })
+  session.append('compaction/end', { compactionId, turn: null })
+  return seqs.length
 }
 
 /**
@@ -156,14 +233,17 @@ async function compactOnce(ctx, agent, signal) {
 async function compressUntilUnder(ctx, agent, signal) {
   const passes = []
   let previousTokens = null
+  let lastPassWasShrink = false
   for (let pass = 0; pass < MAX_PASSES; pass += 1) {
     signal?.throwIfAborted?.()
     const before = await assess(ctx, agent)
     if (before.level !== 'over' && before.level !== 'suggest') return { done: true, passes, verdict: before }
 
-    // A pass that frees almost nothing will not free more on the next one, and
-    // each pass costs a summarization call. Stop instead of burning tokens.
-    if (previousTokens !== null && typeof before.tokens === 'number') {
+    // A summarizing pass that frees almost nothing will not free more on the
+    // next one, and each one costs a model call. Stop instead of burning tokens.
+    // A model-free shrink is exempt: it costs nothing and exists precisely to
+    // make the next summarization request fit.
+    if (!lastPassWasShrink && previousTokens !== null && typeof before.tokens === 'number') {
       const freed = previousTokens - before.tokens
       if (freed < previousTokens * 0.01) {
         return {
@@ -175,13 +255,32 @@ async function compressUntilUnder(ctx, agent, signal) {
       }
     }
     previousTokens = typeof before.tokens === 'number' ? before.tokens : null
+    lastPassWasShrink = false
 
     const result = await compactOnce(ctx, agent, signal)
     if (result === undefined) {
       return { done: false, passes, verdict: before, reason: '当前会话没有 /compact 命令' }
     }
     if (result && result.kind === 'error') {
-      return { done: false, passes, verdict: before, reason: String(result.text ?? '压缩失败') }
+      // The summarization request was itself over the window: shrink the session
+      // with a model-free projection first, then let /compact summarize what is
+      // left. Nothing is deleted — the events stay in the log.
+      const failed = String(result.text ?? '压缩失败')
+      if (/could not produce a useful summary/i.test(failed) && typeof before.contextWindow === 'number') {
+        const target = Math.floor(before.contextWindow * 0.5)
+        const shadowed = shadowPrefix(
+          agent.session,
+          target,
+          '这是为了把会话压回模型窗口而做的先行折叠，尚未生成模型摘要。',
+        )
+        await ctx.sessions?.flush?.(agent.session)
+        if (shadowed > 0) {
+          passes.push({ text: `先行折叠 ${shadowed} 条历史（未调用模型）` })
+          lastPassWasShrink = true
+          continue
+        }
+      }
+      return { done: false, passes, verdict: before, reason: failed }
     }
     // "No compactable history yet." means there is nothing left to fold.
     if (typeof result?.text === 'string' && /No compactable history/i.test(result.text)) {
