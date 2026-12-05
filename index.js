@@ -24,6 +24,18 @@
  * ============================================================================
  */
 
+export const name = 'import-compact'
+
+/**
+ * Only the services the plugin cannot work without.
+ *
+ * `tokenMeter` is resolved lazily through `ctx.get()`: the profile composes it
+ * inside a nested scope, so declaring it in `inject` left the plugin stuck in
+ * `fiberPhase: pending`. `compaction` is not used at all — compression runs
+ * through the shared command registry.
+ */
+export const inject = ['commands', 'llm', 'sessions', 'webServer', 'agents']
+
 // The host's own defaults, so the threshold matches `/compact`.
 const DEFAULT_THRESHOLD_RATIO = 0.8
 const DEFAULT_HEADROOM_TOKENS = 65536
@@ -143,10 +155,26 @@ async function compactOnce(ctx, agent, signal) {
  */
 async function compressUntilUnder(ctx, agent, signal) {
   const passes = []
+  let previousTokens = null
   for (let pass = 0; pass < MAX_PASSES; pass += 1) {
     signal?.throwIfAborted?.()
     const before = await assess(ctx, agent)
     if (before.level !== 'over' && before.level !== 'suggest') return { done: true, passes, verdict: before }
+
+    // A pass that frees almost nothing will not free more on the next one, and
+    // each pass costs a summarization call. Stop instead of burning tokens.
+    if (previousTokens !== null && typeof before.tokens === 'number') {
+      const freed = previousTokens - before.tokens
+      if (freed < previousTokens * 0.01) {
+        return {
+          done: false,
+          passes,
+          verdict: before,
+          reason: `第 ${pass + 1} 轮只释放了 ${freed} tokens（${((freed / previousTokens) * 100).toFixed(1)}%），继续压缩没有意义`,
+        }
+      }
+    }
+    previousTokens = typeof before.tokens === 'number' ? before.tokens : null
 
     const result = await compactOnce(ctx, agent, signal)
     if (result === undefined) {
