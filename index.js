@@ -42,6 +42,16 @@ const DEFAULT_HEADROOM_TOKENS = 65536
 const RESERVED_COMPLETION_TOKENS = 32000
 const MAX_PASSES = 12
 
+/**
+ * The checkpoint frame the host wraps a summary in.
+ *
+ * Copied verbatim from compaction-basic so a resumed model reads the same
+ * framing it would get from the host's own compaction.
+ */
+const CHECKPOINT_PREAMBLE = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow.'
+const SUMMARY_OPEN_TAG = '<compacted-summary>'
+const SUMMARY_CLOSE_TAG = '</compacted-summary>'
+
 /** Current session's provider/model — also the summarizer, so no other vendor sees it. */
 function routedTarget(agent) {
   try {
@@ -294,7 +304,7 @@ async function compressSegment(ctx, agent, budgetChars, signal) {
   const shadowedChars = segment.seqs.reduce((total, seq) => total + textOfEvent(bySeq.get(seq)).length, 0)
   const compactionId = 'import-compact-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10)
 
-  session.append('compaction/start', { compactionId, turn: null })
+  const startEvent = session.append('compaction/start', { compactionId, turn: null })
   let summaryText
   try {
     summaryText = await summarizeSegment(ctx, session, segment.seqs, target, signal)
@@ -305,7 +315,7 @@ async function compressSegment(ctx, agent, budgetChars, signal) {
     throw error
   }
 
-  session.append('compaction/summary', {
+  const summaryEvent = session.append('compaction/summary', {
     compactionId,
     summary: [{ type: 'text', text: '<compacted-summary>\n\n' + summaryText + '\n\n</compacted-summary>' }],
     shadowedRange: { start: segment.start, end: segment.end },
@@ -314,6 +324,31 @@ async function compressSegment(ctx, agent, budgetChars, signal) {
     provider: target.provider,
     model: target.model,
   })
+
+  // The checkpoint message, and the reason it is not optional.
+  //
+  // The token meter settles a compaction through its shadow-price protocol: the
+  // `compaction/summary` ARMS a claim for the shadowed range, and the surface
+  // replacement immediately AFTER it settles that claim. Without this event the
+  // claim is never consumed, so `tokenMeter.measure()` keeps reporting the
+  // pre-compaction size and the loop concludes that nothing was freed.
+  //
+  // The host's own engine appends exactly this: a user message framed as the
+  // checkpoint, carrying `surfaceOp: { op: 'replace', startSeq, endSeq }`.
+  const { createUserMessage } = await import('@deepseek-ai/dsh-llm')
+  const checkpoint = createUserMessage({
+    content: [
+      { type: 'text', text: CHECKPOINT_PREAMBLE + '\n\n' + SUMMARY_OPEN_TAG },
+      { type: 'text', text: summaryText },
+      { type: 'text', text: SUMMARY_CLOSE_TAG },
+    ],
+    source: { kind: 'compact-checkpoint', compactionId },
+  })
+  session.append('user/message', checkpoint, {
+    surfaceOp: { op: 'replace', startSeq: segment.start, endSeq: segment.end },
+    sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...segment.seqs],
+  })
+
   session.append('compaction/end', { compactionId, turn: null })
   await ctx.sessions?.flush?.(session)
   return segment.seqs.length
