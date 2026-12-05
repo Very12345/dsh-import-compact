@@ -5,6 +5,9 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect, useCallback } = React
 
+    // Shared with the sibling dock panel so only one can be open at a time.
+    const PANEL_EVENT = 'dsh-dock-panel-open'
+
     const RED = 'rgba(255, 71, 71, 0.55)'
     const RED_SOFT = 'rgba(255, 71, 71, 0.28)'
 
@@ -108,17 +111,22 @@ window.__ModuleLoader__.load({
 
       // Only one dock panel should be open at a time, otherwise the two overlap.
       // The sibling force-approve panel listens for the same event.
-      const PANEL_EVENT = 'dsh-dock-panel-open'
-      const openPanel = () => {
-        window.dispatchEvent(new CustomEvent(PANEL_EVENT, { detail: 'import-compact' }))
-        setOpen((v) => !v)
-        setResult('')
-      }
+      //
+      // This hook MUST sit above the early return below: a hook placed after a
+      // conditional return changes the hook count between renders, which makes
+      // React unmount the component as soon as state arrives — that is why the
+      // button vanished.
       useEffect(() => {
         const onOther = (event) => { if (event.detail !== 'import-compact') setOpen(false) }
         window.addEventListener(PANEL_EVENT, onOther)
         return () => window.removeEventListener(PANEL_EVENT, onOther)
       }, [])
+
+      const openPanel = () => {
+        window.dispatchEvent(new CustomEvent(PANEL_EVENT, { detail: 'import-compact' }))
+        setOpen((v) => !v)
+        setResult('')
+      }
 
       // 只在「超过模型窗口」时渲染；达到阈值只由插件在命令输出里提示。
       if (!state || state.showButton !== true) return null
