@@ -134,6 +134,23 @@ function describe(verdict) {
 // then re-measures and repeats. Every request stays under the limit and the
 // session converges without ever asking the model to swallow the whole history.
 
+/**
+ * Every event in the session log.
+ *
+ * The public API is `snapshotEvents()`; `eventsSnapshot` is an internal cache
+ * field, so calling it as a function yielded an empty list and made every node
+ * price as zero characters.
+ */
+function sessionEvents(session) {
+  try {
+    if (typeof session?.snapshotEvents === 'function') return session.snapshotEvents()
+  } catch { /* fall through to the deprecated accessors */ }
+  try {
+    if (Array.isArray(session?.eventsSnapshot)) return session.eventsSnapshot
+  } catch { /* nothing else to try */ }
+  return []
+}
+
 /** Text of one surface event. */
 function textOfEvent(event) {
   if (!event) return ''
@@ -174,8 +191,7 @@ function selectSegment(session, budgetChars) {
   const surface = session.surface?.nodes ?? []
   if (surface.length < 2) return null
 
-  const events = session.eventsSnapshot?.() ?? []
-  const bySeq = new Map(events.map((e) => [e.seq, e]))
+  const bySeq = new Map(sessionEvents(session).map((e) => [e.seq, e]))
 
   // A system/message that opens the surface is protected by the format.
   const headProtected = bySeq.get(surface[0])?.type === 'system/message'
@@ -217,7 +233,7 @@ function selectSegment(session, budgetChars) {
 /** Summarize one segment with the session's own model. */
 async function summarizeSegment(ctx, session, seqs, target, signal) {
   const { BlockAssembler, createUserMessage } = await import('@deepseek-ai/dsh-llm')
-  const bySeq = new Map((session.eventsSnapshot?.() ?? []).map((e) => [e.seq, e]))
+  const bySeq = new Map(sessionEvents(session).map((e) => [e.seq, e]))
 
   const transcript = seqs
     .map((seq) => {
@@ -274,7 +290,7 @@ async function compressSegment(ctx, agent, budgetChars, signal) {
   const segment = selectSegment(session, budgetChars)
   if (segment === null) return 0
 
-  const bySeq = new Map((session.eventsSnapshot?.() ?? []).map((e) => [e.seq, e]))
+  const bySeq = new Map(sessionEvents(session).map((e) => [e.seq, e]))
   const shadowedChars = segment.seqs.reduce((total, seq) => total + textOfEvent(bySeq.get(seq)).length, 0)
   const compactionId = 'import-compact-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10)
 
