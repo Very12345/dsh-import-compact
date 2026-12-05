@@ -123,173 +123,234 @@ function describe(verdict) {
 }
 
 // ---------------------------------------------------------------------------
-// Compression: run the host's own /compact
+// Segmented compression
 // ---------------------------------------------------------------------------
+//
+// The host's /compact summarizes EVERYTHING it shadows in one request. When a
+// session sits at 206% of the window, that request is itself over the limit, so
+// the host answers "Compaction could not produce a useful summary" and nothing
+// shrinks. Compression therefore runs in segments: each pass takes the oldest
+// span that still fits inside the window, summarizes just that span, shadows it,
+// then re-measures and repeats. Every request stays under the limit and the
+// session converges without ever asking the model to swallow the whole history.
 
-/**
- * One pass of the host's native `/compact`.
- *
- * The compaction SERVICE is isolated inside a preset group, so `ctx.compaction`
- * is not reachable from a top-level plugin. The commands registry is shared
- * across those layers, so running the registered `/compact` command is the
- * supported way in — it uses the host's own span selection, summarizer and
- * durable event sequence.
- *
- * @returns the command result, or `undefined` when `/compact` is unknown.
- */
-async function compactOnce(ctx, agent, signal) {
-  const controller = new AbortController()
-  const abort = () => controller.abort()
-  signal?.addEventListener?.('abort', abort)
-  try {
-    return await ctx.commands.execute(agent, '/compact', [], controller.signal)
-  } finally {
-    signal?.removeEventListener?.('abort', abort)
-  }
+/** Text of one surface event. */
+function textOfEvent(event) {
+  if (!event) return ''
+  const content = event.type === 'tool/result'
+    ? (event.data?.message?.content ?? event.data?.content)
+    : event.type === 'user/message' ? event.data?.content : event.data?.message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((block) => (block?.type === 'text' && typeof block.text === 'string' ? block.text : ''))
+    .join('')
 }
 
-// ---------------------------------------------------------------------------
-// Pre-shrinking, so the summarizer request itself can fit in the window
-// ---------------------------------------------------------------------------
+/** Tool-call ids a node advertises or settles, so a span never splits a pair. */
+function callIdsOf(event) {
+  if (event?.type === 'assistant/message') {
+    const ids = new Set()
+    for (const block of event.data?.message?.content ?? []) {
+      if (block?.type === 'tool-call' && typeof block.id === 'string') ids.add(block.id)
+    }
+    return ids
+  }
+  if (event?.type === 'tool/result') {
+    const id = event.data?.message?.toolCallId
+    return typeof id === 'string' ? new Set([id]) : new Set()
+  }
+  return new Set()
+}
 
 /**
- * Shadow a prefix of the surface WITHOUT calling a model.
+ * Pick the oldest span to compress: start at the first shadowable node and grow
+ * until one more node would exceed the per-segment budget, then walk back so the
+ * span never ends between a tool call and its result.
  *
- * Why this exists: `/compact` asks the model to summarize everything it shadows,
- * so when a session is 206% of the window the summarization request is itself
- * over the window and the host answers "Compaction could not produce a useful
- * summary". Shadowing is only a projection — the events stay in the log — so a
- * placeholder summary costs nothing and brings the request back under the limit.
- *
- * @returns the number of shadowed nodes, or 0 when nothing could be shadowed.
+ * @returns `{ start, end, seqs }`, or `null` when nothing can be taken.
  */
-function shadowPrefix(session, maxChars, reason) {
+function selectSegment(session, budgetChars) {
   const surface = session.surface?.nodes ?? []
-  if (surface.length < 3) return 0
+  if (surface.length < 2) return null
 
   const events = session.eventsSnapshot?.() ?? []
   const bySeq = new Map(events.map((e) => [e.seq, e]))
+
   // A system/message that opens the surface is protected by the format.
   const headProtected = bySeq.get(surface[0])?.type === 'system/message'
   const firstIdx = headProtected ? 1 : 0
-  if (firstIdx >= surface.length - 1) return 0
+  // Never shadow the newest node: the latest context must stay visible.
+  const lastIdx = surface.length - 2
+  if (firstIdx > lastIdx) return null
 
-  const textLength = (event) => {
-    if (!event) return 0
-    const content = event.type === 'tool/result'
-      ? (event.data?.message?.content ?? event.data?.content)
-      : event.type === 'user/message' ? event.data?.content : event.data?.message?.content
-    if (typeof content === 'string') return content.length
-    if (!Array.isArray(content)) return 0
-    return content
-      .map((block) => (block?.type === 'text' && typeof block.text === 'string' ? block.text : ''))
-      .join('').length
+  let endIdx = firstIdx
+  let chars = 0
+  while (endIdx <= lastIdx) {
+    const next = textOfEvent(bySeq.get(surface[endIdx])).length
+    // Always take at least one node, otherwise one oversized node stalls forever.
+    if (endIdx > firstIdx && chars + next > budgetChars) break
+    chars += next
+    endIdx += 1
   }
+  if (endIdx === firstIdx) return null
 
-  // Walk from the end, keeping the newest nodes that fit maxChars; shadow the rest.
-  let kept = 0
-  let keepFrom = surface.length
-  while (keepFrom > firstIdx) {
-    const next = textLength(bySeq.get(surface[keepFrom - 1]))
-    if (kept + next > maxChars && keepFrom < surface.length) break
-    kept += next
-    keepFrom -= 1
+  // Walk back while the node just past the cut settles a call advertised inside.
+  while (endIdx > firstIdx + 1) {
+    const settledAfter = callIdsOf(bySeq.get(surface[endIdx]))
+    if (settledAfter.size === 0) break
+    let advertisedInside = false
+    for (let index = endIdx - 1; index >= firstIdx; index -= 1) {
+      for (const id of settledAfter) {
+        if (callIdsOf(bySeq.get(surface[index])).has(id)) { advertisedInside = true; break }
+      }
+      if (advertisedInside) break
+    }
+    if (!advertisedInside) break
+    endIdx -= 1
   }
-  if (keepFrom <= firstIdx) return 0
+  if (endIdx <= firstIdx) return null
 
-  const seqs = surface.slice(firstIdx, keepFrom)
-  const shadowedChars = seqs.reduce((total, seq) => total + textLength(bySeq.get(seq)), 0)
-  const compactionId = `import-compact-shrink-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return { start: surface[firstIdx], end: surface[endIdx - 1], seqs: surface.slice(firstIdx, endIdx) }
+}
 
-  const summary = [
-    '<compacted-summary>',
-    '',
-    `较早的 ${seqs.length} 条历史在此处折叠（约 ${shadowedChars} 字符），原始记录仍保存在会话日志中。`,
-    reason,
-    '',
-    '需要这段内容时，请用户指明要回溯的范围。',
-    '',
-    '</compacted-summary>',
-  ].join('\n')
+/** Summarize one segment with the session's own model. */
+async function summarizeSegment(ctx, session, seqs, target, signal) {
+  const { BlockAssembler, createUserMessage } = await import('@deepseek-ai/dsh-llm')
+  const bySeq = new Map((session.eventsSnapshot?.() ?? []).map((e) => [e.seq, e]))
 
-  session.append('compaction/start', { compactionId, turn: null })
-  session.append('compaction/summary', {
-    compactionId,
-    summary: [{ type: 'text', text: summary }],
-    shadowedRange: { start: seqs[0], end: seqs[seqs.length - 1] },
-    shadowedSeqs: seqs,
-    shadowedTokenCount: Math.round(shadowedChars / 3.6),
-    provider: 'import-compact',
-    model: 'shrink',
-  })
-  session.append('compaction/end', { compactionId, turn: null })
-  return seqs.length
+  const transcript = seqs
+    .map((seq) => {
+      const event = bySeq.get(seq)
+      const text = textOfEvent(event)
+      if (text === '') return ''
+      const role = event.type === 'user/message' ? '用户'
+        : event.type === 'assistant/message' ? '助手'
+          : event.type === 'tool/result' ? '工具输出'
+            : '系统'
+      return role + '：' + text.slice(0, 6000)
+    })
+    .filter((line) => line !== '')
+    .join('\n\n')
+
+  const system = [
+    '你在为一个被导入的长对话生成压缩摘要，供后续对话继续使用。',
+    '只输出摘要正文，不要标题、寒暄或代码块围栏。',
+    '必须保留：用户的目标与约束、已做出的关键决定与理由、当前进度与未完成事项、',
+    '重要的文件路径、参数与编号。工具输出的细节可以概括，但结论必须保留。',
+    '用中文，条理清晰，尽量紧凑。',
+  ].join('')
+
+  const call = await ctx.llm.prepareCall({ ...target, maxTokens: 8192 }, signal)
+  const assembler = new BlockAssembler()
+  const messages = [createUserMessage({
+    content: [{ type: 'text', text: '请为以下对话片段生成压缩摘要：\n\n' + transcript }],
+    source: { kind: 'import-compact' },
+  })]
+  for await (const chunk of call.stream({ ...call.config, messages, system, purpose: 'import-compact', signal })) {
+    assembler.push(chunk)
+  }
+  const text = assembler
+    .blocks()
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('')
+    .trim()
+  if (text === '') throw new Error('摘要模型没有返回内容')
+  return text
 }
 
 /**
- * Compress until the session fits: each pass runs the native `/compact`, then
- * re-measures; still over → repeat.
+ * Compress one segment: summarize it with the session's model, then shadow it.
+ * The start/summary/end triple stays balanced even when the summary fails.
+ *
+ * @returns the number of shadowed nodes, or 0 when no segment could be taken.
+ */
+async function compressSegment(ctx, agent, budgetChars, signal) {
+  const session = agent.session
+  const target = routedTarget(agent)
+  if (!target) throw new Error('拿不到当前会话的 provider/model，无法用同一来源写摘要')
+
+  const segment = selectSegment(session, budgetChars)
+  if (segment === null) return 0
+
+  const bySeq = new Map((session.eventsSnapshot?.() ?? []).map((e) => [e.seq, e]))
+  const shadowedChars = segment.seqs.reduce((total, seq) => total + textOfEvent(bySeq.get(seq)).length, 0)
+  const compactionId = 'import-compact-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10)
+
+  session.append('compaction/start', { compactionId, turn: null })
+  let summaryText
+  try {
+    summaryText = await summarizeSegment(ctx, session, segment.seqs, target, signal)
+  } catch (error) {
+    // A failed summary must still close the block, or the unmatched start makes
+    // every later compaction fail.
+    session.append('compaction/end', { compactionId, turn: null })
+    throw error
+  }
+
+  session.append('compaction/summary', {
+    compactionId,
+    summary: [{ type: 'text', text: '<compacted-summary>\n\n' + summaryText + '\n\n</compacted-summary>' }],
+    shadowedRange: { start: segment.start, end: segment.end },
+    shadowedSeqs: segment.seqs,
+    shadowedTokenCount: Math.round(shadowedChars / 3.6),
+    provider: target.provider,
+    model: target.model,
+  })
+  session.append('compaction/end', { compactionId, turn: null })
+  await ctx.sessions?.flush?.(session)
+  return segment.seqs.length
+}
+
+/**
+ * Compress segment by segment until the session fits.
+ *
+ * Each segment is sized so its summarization request stays inside the window,
+ * which is what makes a 206% session compressible at all.
  */
 async function compressUntilUnder(ctx, agent, signal) {
   const passes = []
   let previousTokens = null
-  let lastPassWasShrink = false
   for (let pass = 0; pass < MAX_PASSES; pass += 1) {
     signal?.throwIfAborted?.()
     const before = await assess(ctx, agent)
     if (before.level !== 'over' && before.level !== 'suggest') return { done: true, passes, verdict: before }
+    if (typeof before.contextWindow !== 'number') {
+      return { done: false, passes, verdict: before, reason: '拿不到模型窗口，无法确定分段大小' }
+    }
 
-    // A summarizing pass that frees almost nothing will not free more on the
-    // next one, and each one costs a model call. Stop instead of burning tokens.
-    // A model-free shrink is exempt: it costs nothing and exists precisely to
-    // make the next summarization request fit.
-    if (!lastPassWasShrink && previousTokens !== null && typeof before.tokens === 'number') {
+    // A pass that frees almost nothing will not free more on the next one, and
+    // each pass costs a summarization call. Stop instead of burning tokens.
+    if (previousTokens !== null && typeof before.tokens === 'number') {
       const freed = previousTokens - before.tokens
       if (freed < previousTokens * 0.01) {
         return {
           done: false,
           passes,
           verdict: before,
-          reason: `第 ${pass + 1} 轮只释放了 ${freed} tokens（${((freed / previousTokens) * 100).toFixed(1)}%），继续压缩没有意义`,
+          reason: '第 ' + (pass + 1) + ' 段只释放了 ' + freed + ' tokens（' + ((freed / previousTokens) * 100).toFixed(1) + '%），继续压缩没有意义',
         }
       }
     }
     previousTokens = typeof before.tokens === 'number' ? before.tokens : null
-    lastPassWasShrink = false
 
-    const result = await compactOnce(ctx, agent, signal)
-    if (result === undefined) {
-      return { done: false, passes, verdict: before, reason: '当前会话没有 /compact 命令' }
+    // The segment must fit inside a summarization request: half the window
+    // leaves room for the system head, the tools and the summary output.
+    const budgetChars = Math.floor(before.contextWindow * 0.5 * 3.6)
+    let shadowed
+    try {
+      shadowed = await compressSegment(ctx, agent, budgetChars, signal)
+    } catch (error) {
+      return { done: false, passes, verdict: before, reason: '第 ' + (pass + 1) + ' 段摘要失败：' + String(error?.message ?? error) }
     }
-    if (result && result.kind === 'error') {
-      // The summarization request was itself over the window: shrink the session
-      // with a model-free projection first, then let /compact summarize what is
-      // left. Nothing is deleted — the events stay in the log.
-      const failed = String(result.text ?? '压缩失败')
-      if (/could not produce a useful summary/i.test(failed) && typeof before.contextWindow === 'number') {
-        const target = Math.floor(before.contextWindow * 0.5)
-        const shadowed = shadowPrefix(
-          agent.session,
-          target,
-          '这是为了把会话压回模型窗口而做的先行折叠，尚未生成模型摘要。',
-        )
-        await ctx.sessions?.flush?.(agent.session)
-        if (shadowed > 0) {
-          passes.push({ text: `先行折叠 ${shadowed} 条历史（未调用模型）` })
-          lastPassWasShrink = true
-          continue
-        }
-      }
-      return { done: false, passes, verdict: before, reason: failed }
-    }
-    // "No compactable history yet." means there is nothing left to fold.
-    if (typeof result?.text === 'string' && /No compactable history/i.test(result.text)) {
+    if (shadowed === 0) {
       return { done: false, passes, verdict: before, reason: '没有可压缩的历史了' }
     }
-    passes.push({ text: typeof result?.text === 'string' ? result.text : '' })
+    passes.push({ text: '压缩第 ' + (pass + 1) + ' 段：遮蔽 ' + shadowed + ' 条历史' })
   }
   const after = await assess(ctx, agent)
-  return { done: after.level === 'ok', passes, verdict: after, reason: `已达 ${MAX_PASSES} 轮上限` }
+  return { done: after.level === 'ok', passes, verdict: after, reason: '已达 ' + MAX_PASSES + ' 段上限' }
 }
 
 function readJson(req) {
