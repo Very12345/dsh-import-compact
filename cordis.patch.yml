@@ -1,0 +1,7 @@
+# dsh-import-compact —— 导入会话的上下文预算把关
+#
+# 只在导入的会话超过模型窗口时提供按钮；压缩由用户点击才触发，
+# 摘要沿用会话自己路由的供应商，不会换成别的模型服务商。
+- insert:
+    - id: import-compact
+      name: dsh-import-compact
