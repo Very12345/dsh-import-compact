@@ -34,10 +34,14 @@ const CommandDefinitionId = (id) => id
 export const name = 'import-compact'
 
 /**
- * `compaction` 是 DSH 原生手动压缩入口（`/compact` 也走它）；`agents` 用来按
- * sessionId 定位会话。两者都必须在 inject 里声明，否则 ctx 上取不到。
+ * Only the services the plugin cannot work without are declared here.
+ *
+ * `tokenMeter` and `compaction` are resolved lazily through `ctx.get()` instead.
+ * The profile composes them inside a nested scope (compaction-basic brings the
+ * meter along), so declaring them in `inject` left the plugin stuck in
+ * `fiberPhase: pending` waiting for services that never appear in its own scope.
  */
-export const inject = ['commands', 'llm', 'tokenMeter', 'sessions', 'webServer', 'compaction', 'agents']
+export const inject = ['commands', 'llm', 'sessions', 'webServer', 'agents']
 
 /** 与 dsh-compaction-basic 的默认值保持一致。 */
 const DEFAULT_THRESHOLD_RATIO = 0.8
@@ -67,7 +71,9 @@ function routedTarget(agent) {
 /** 宿主自己测出来的当前可见 token 数。 */
 function visibleTokens(ctx, session) {
   try {
-    const measured = ctx.tokenMeter.measure(session)
+    const meter = ctx.get?.('tokenMeter') ?? ctx.tokenMeter
+    if (!meter) return undefined
+    const measured = meter.measure(session)
     const total = measured?.totalTokens
     return typeof total === 'number' && Number.isFinite(total) ? Math.max(0, Math.round(total)) : undefined
   } catch {
@@ -164,7 +170,11 @@ async function compressUntilUnder(ctx, agent, signal) {
       return { done: true, passes, verdict: before }
     }
 
-    const result = await ctx.compaction.compactNow(agent, signal)
+    const compaction = ctx.get?.('compaction') ?? ctx.compaction
+    if (!compaction) {
+      return { done: false, passes, verdict: before, reason: '当前环境没有压缩服务（compaction-basic 未启用）' }
+    }
+    const result = await compaction.compactNow(agent, signal)
     if (result === null || result === undefined) {
       return { done: false, passes, verdict: before, reason: '没有可压缩的历史了' }
     }
