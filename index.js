@@ -55,6 +55,16 @@ const SUMMARY_CLOSE_TAG = '</compacted-summary>'
 /** Current session's provider/model — also the summarizer, so no other vendor sees it. */
 function routedTarget(agent) {
   try {
+    // AgentModel.current() covers a restored session before its first turn:
+    // it reads the durable model/selection, then the live route fallback from
+    // Agent.options. A freshly imported conversation has no request/header yet,
+    // so relying on requestHeader() alone made the initial status "unknown".
+    const selected = agent?.model?.current?.()
+    if (typeof selected?.provider === 'string' && typeof selected?.model === 'string') {
+      return { provider: selected.provider, model: selected.model }
+    }
+  } catch { /* fall through */ }
+  try {
     const config = agent?.session?.requestHeader?.()?.config
     if (typeof config?.provider === 'string' && typeof config?.model === 'string') {
       return { provider: config.provider, model: config.model }
@@ -430,6 +440,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/import-compact/status',
+    auth: 'required',
     handler: async (req, res) => {
       try {
         const body = await readJson(req)
@@ -446,6 +457,7 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/import-compact/compress',
+    auth: 'required',
     handler: async (req, res) => {
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, message: '只支持 POST' }); return }
       try {

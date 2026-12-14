@@ -57,17 +57,31 @@ window.__ModuleLoader__.load({
       },
     }
 
+    function endpointUrl(path) {
+      const base = typeof document !== 'undefined' && typeof document.baseURI === 'string' ? document.baseURI : 'http://localhost/'
+      return new URL(String(path).replace(/^\/+/, ''), base).toString()
+    }
+
     async function post(path, sessionId) {
-      const response = await fetch(path, {
+      const response = await fetch(endpointUrl(path), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ sessionId }),
+        credentials: 'same-origin',
+        cache: 'no-store',
       })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.json()
     }
 
     function ImportCompact(props) {
       const sessionId = props?.sessionId
+      const useSession = props?.useSession
+      // The live Agent may not exist yet when the page first mounts. Subscribe
+      // to its run state so a turn ending (including a CONTEXT_WINDOW_EXCEEDED
+      // failure) immediately re-checks the budget instead of leaving the
+      // button hidden behind the unknown result from the first mount.
+      const running = typeof useSession === 'function' ? useSession((snapshot) => snapshot.running) : undefined
       const [state, setState] = useState(null)
       const [open, setOpen] = useState(false)
       const [busy, setBusy] = useState(false)
@@ -84,10 +98,30 @@ window.__ModuleLoader__.load({
       }, [sessionId])
 
       useEffect(() => {
-        let cancelled = false
         refresh().catch(() => {})
-        return () => { cancelled = true }
-      }, [refresh])
+      }, [running, refresh])
+
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let cancelled = false
+        const check = () => { if (!cancelled) refresh().catch(() => {}) }
+        // A restored Agent and its first request/header can arrive a moment
+        // after the session view. Keep probing while the page is visible so a
+        // missing Agent or model route on mount can recover without a reload.
+        const timer = setInterval(check, 2500)
+        const onFocus = () => check()
+        const onVisibility = () => { if (document.visibilityState === 'visible') check() }
+        window.addEventListener('focus', onFocus)
+        window.addEventListener('online', onFocus)
+        document.addEventListener('visibilitychange', onVisibility)
+        return () => {
+          cancelled = true
+          clearInterval(timer)
+          window.removeEventListener('focus', onFocus)
+          window.removeEventListener('online', onFocus)
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }, [sessionId, refresh])
 
       async function compress() {
         setBusy(true)

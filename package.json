@@ -1,7 +1,7 @@
 {
   "name": "dsh-import-compact",
-  "version": "0.5.0",
-  "description": "DSH 插件：导入会话的上下文预算把关 —— 超阈值提示 /compact，超窗口时提供用户触发的分段压缩。",
+  "version": "0.5.1",
+  "description": "DSH 插件：导入会话的上下文预算把关 —— 超阈值提示压缩，超窗口时提供用户触发的分段压缩。",
   "type": "module",
   "main": "index.js",
   "license": "MIT",
